@@ -14,6 +14,7 @@ using Microsoft.Extensions.Options;
 using Moq;
 using Newtonsoft.Json.Linq;
 using Newtonsoft.Json.Serialization;
+using StackExchange.Redis;
 using Xunit;
 
 namespace Microsoft.AspNetCore.SignalR.StackExchangeRedis.Tests;
@@ -29,7 +30,12 @@ public class RedisHubLifetimeManagerTests : ScaleoutHubLifetimeManagerTests<Test
 
     private RedisHubLifetimeManager<Hub> CreateLifetimeManager(TestRedisServer server, MessagePackHubProtocolOptions messagePackOptions = null, NewtonsoftJsonHubProtocolOptions jsonOptions = null)
     {
-        var options = new RedisOptions() { ConnectionFactory = async (t) => await Task.FromResult(new TestConnectionMultiplexer(server)) };
+        return CreateLifetimeManager(_ => Task.FromResult<IConnectionMultiplexer>(new TestConnectionMultiplexer(server)), messagePackOptions, jsonOptions);
+    }
+
+    private RedisHubLifetimeManager<Hub> CreateLifetimeManager(Func<TextWriter, Task<IConnectionMultiplexer>> factory, MessagePackHubProtocolOptions messagePackOptions = null, NewtonsoftJsonHubProtocolOptions jsonOptions = null)
+    {
+        var options = new RedisOptions { ConnectionFactory = factory };
         messagePackOptions = messagePackOptions ?? new MessagePackHubProtocolOptions();
         jsonOptions = jsonOptions ?? new NewtonsoftJsonHubProtocolOptions();
         return new RedisHubLifetimeManager<Hub>(
@@ -84,6 +90,74 @@ public class RedisHubLifetimeManagerTests : ScaleoutHubLifetimeManagerTests<Test
                         });
                 });
         }
+    }
+
+    [Fact]
+    public async Task ConnectionWaitsForStartupSubscriptionsAndRetriesAfterFailure()
+    {
+        var pending = new TaskCompletionSource<ChannelMessageQueue>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subscriber = new Mock<ISubscriber>();
+        subscriber.Setup(s => s.SubscribeAsync(It.IsAny<RedisChannel>(), CommandFlags.None)).Returns(pending.Task);
+        var first = new Mock<IConnectionMultiplexer>();
+        first.Setup(c => c.GetSubscriber(null)).Returns(subscriber.Object);
+        var server = new TestRedisServer();
+        var attempts = 0;
+        var manager = CreateLifetimeManager(_ => Task.FromResult<IConnectionMultiplexer>(
+            ++attempts == 1 ? first.Object : new TestConnectionMultiplexer(server)));
+
+        using var client = new TestClient();
+        var connection = HubConnectionContextUtils.Create(client.Connection);
+        var connected = manager.OnConnectedAsync(connection);
+        subscriber.Verify(s => s.SubscribeAsync(It.IsAny<RedisChannel>(), CommandFlags.None), Times.Once);
+        pending.SetException(new InvalidOperationException("Startup failed."));
+        await connected.DefaultTimeout();
+
+        first.Verify(c => c.Dispose(), Times.Once);
+        Assert.Equal(2, attempts);
+        await manager.SendAllAsync("Hello", new object[] { "world" }).DefaultTimeout();
+        Assert.Equal("Hello", Assert.IsType<InvocationMessage>(await client.ReadAsync().DefaultTimeout()).Target);
+        await manager.OnDisconnectedAsync(connection).DefaultTimeout();
+    }
+
+    [Fact]
+    public async Task DisconnectSkipsFailedConnectionAfterAnotherClientRetries()
+    {
+        var available = false;
+        var manager = CreateLifetimeManager(_ => available
+            ? Task.FromResult<IConnectionMultiplexer>(new TestConnectionMultiplexer(new TestRedisServer()))
+            : throw new InvalidOperationException("Startup failed."));
+        using var failed = new TestClient();
+        var connection = HubConnectionContextUtils.Create(failed.Connection);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.OnConnectedAsync(connection)).DefaultTimeout();
+
+        available = true;
+        using var client = new TestClient();
+        var retry = HubConnectionContextUtils.Create(client.Connection);
+        await manager.OnConnectedAsync(retry).DefaultTimeout();
+        await manager.OnDisconnectedAsync(connection).DefaultTimeout();
+        await manager.OnDisconnectedAsync(retry).DefaultTimeout();
+    }
+
+    [Fact]
+    public async Task DisposeDuringStartupReleasesLateConnectionAndStopsRetries()
+    {
+        var pending = new TaskCompletionSource<IConnectionMultiplexer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        var manager = CreateLifetimeManager(_ =>
+        {
+            attempts++;
+            return pending.Task;
+        });
+        using var client = new TestClient();
+        var connected = manager.OnConnectedAsync(HubConnectionContextUtils.Create(client.Connection));
+
+        manager.Dispose();
+        var connection = new Mock<IConnectionMultiplexer>();
+        connection.Setup(c => c.GetSubscriber(null)).Returns(new TestSubscriber(new TestRedisServer()));
+        pending.SetResult(connection.Object);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => connected).DefaultTimeout();
+        connection.Verify(c => c.Dispose(), Times.Once);
+        Assert.Equal(1, attempts);
     }
 
     [Fact]

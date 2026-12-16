@@ -24,7 +24,9 @@ public class RedisHubLifetimeManager<THub> : HubLifetimeManager<THub>, IDisposab
     private readonly HubConnectionStore _connections = new HubConnectionStore();
     private readonly RedisSubscriptionManager _groups = new RedisSubscriptionManager();
     private readonly RedisSubscriptionManager _users = new RedisSubscriptionManager();
-    private IConnectionMultiplexer? _redisServerConnection;
+    private volatile IConnectionMultiplexer? _redisServerConnection;
+    private readonly Lock _disposeLock = new();
+    private volatile bool _disposed;
     private ISubscriber? _bus;
     private readonly ILogger _logger;
     private readonly RedisOptions _options;
@@ -112,8 +114,8 @@ public class RedisHubLifetimeManager<THub> : HubLifetimeManager<THub>, IDisposab
     {
         _connections.Remove(connection);
 
-        // If the bus is null then the Redis connection failed to be established and none of the other connection setup ran
-        if (_bus is null)
+        // Another client may have initialized Redis after this connection failed to start.
+        if (connection.Features.Get<IRedisFeature>() is null || _bus is null)
         {
             return;
         }
@@ -340,9 +342,27 @@ public class RedisHubLifetimeManager<THub> : HubLifetimeManager<THub>, IDisposab
     /// </summary>
     public void Dispose()
     {
-        _bus?.UnsubscribeAll();
-        _redisServerConnection?.Dispose();
+        lock (_disposeLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+        }
+
         _ackHandler.Dispose();
+        if (_redisServerConnection is { } connection)
+        {
+            try
+            {
+                _bus!.UnsubscribeAll();
+            }
+            finally
+            {
+                connection.Dispose();
+            }
+        }
     }
 
     /// <inheritdoc/>
@@ -705,29 +725,17 @@ public class RedisHubLifetimeManager<THub> : HubLifetimeManager<THub>, IDisposab
         if (_redisServerConnection == null)
         {
             await _connectionLock.WaitAsync();
+            IConnectionMultiplexer? connection = null;
             try
             {
                 if (_redisServerConnection == null)
                 {
-                    var writer = new LoggerTextWriter(_logger);
-                    try
-                    {
-                        _redisServerConnection = await _options.ConnectAsync(writer);
-                    }
-                    catch (Exception ex)
-                    {
-                        // If the connection hasn't been established yet we shouldn't keep logging the same error over and over
-                        // for every new client connection.
-                        if (!_redisConnectErrorLogged)
-                        {
-                            RedisLog.ErrorConnecting(_logger, ex);
-                            _redisConnectErrorLogged = true;
-                        }
-                        throw;
-                    }
-                    _bus = _redisServerConnection.GetSubscriber();
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    connection = await _options.ConnectAsync(new LoggerTextWriter(_logger));
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    _bus = connection.GetSubscriber();
 
-                    _redisServerConnection.ConnectionRestored += (_, e) =>
+                    connection.ConnectionRestored += (_, e) =>
                     {
                         // We use the subscription connection type
                         // Ignore messages from the interactive connection (avoids duplicates)
@@ -739,7 +747,7 @@ public class RedisHubLifetimeManager<THub> : HubLifetimeManager<THub>, IDisposab
                         RedisLog.ConnectionRestored(_logger);
                     };
 
-                    _redisServerConnection.ConnectionFailed += (_, e) =>
+                    connection.ConnectionFailed += (_, e) =>
                     {
                         // We use the subscription connection type
                         // Ignore messages from the interactive connection (avoids duplicates)
@@ -754,7 +762,7 @@ public class RedisHubLifetimeManager<THub> : HubLifetimeManager<THub>, IDisposab
                         }
                     };
 
-                    if (_redisServerConnection.IsConnected)
+                    if (connection.IsConnected)
                     {
                         RedisLog.Connected(_logger);
                     }
@@ -767,7 +775,26 @@ public class RedisHubLifetimeManager<THub> : HubLifetimeManager<THub>, IDisposab
                     await SubscribeToGroupManagementChannel();
                     await SubscribeToAckChannel();
                     await SubscribeToReturnResultsAsync();
+
+                    // Publish readiness only after all four subscriptions succeed. Dispose can race startup.
+                    lock (_disposeLock)
+                    {
+                        ObjectDisposedException.ThrowIf(_disposed, this);
+                        _redisServerConnection = connection;
+                    }
                 }
+            }
+            catch (Exception ex)
+            {
+                _bus = null;
+                connection?.Dispose();
+                // Avoid repeating the same startup error for every client connection.
+                if (!_disposed && !_redisConnectErrorLogged)
+                {
+                    RedisLog.ErrorConnecting(_logger, ex);
+                    _redisConnectErrorLogged = true;
+                }
+                throw;
             }
             finally
             {
